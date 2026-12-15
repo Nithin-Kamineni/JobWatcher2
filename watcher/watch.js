@@ -3,9 +3,15 @@
 // SimplifyJobs internship list, filters by keywords, and reports only new jobs.
 // Node 22+, no dependencies. Adapters, scoring and tagging live in watcher/lib/ (the dashboard reuses them).
 //
-// Usage:  node watcher/watch.js [--dry] [--company "NVIDIA"] [--no-simplify] [--reset] [--out DIR]
+// Usage:  node watcher/watch.js [--dry] [--company "NVIDIA"] [--ats workday] [--skip-ats workday] [--state NAME]
+//                               [--no-simplify] [--reset] [--out DIR]
 //   --dry          don't write anything (prints the digest to stdout)
 //   --company X    only poll companies whose name contains X
+//   --ats A,B      only poll companies whose ats is one of these (no SimplifyJobs, no manual list)
+//   --skip-ats A,B leave out companies whose ats is one of these (GitHub skips workday: Workday answers its
+//                  runners with HTTP 429 since 2026-11-18, so the home PC's dashboard polls Workday instead)
+//   --state NAME   use watcher/state/seen_NAME.json + last_run_NAME.json and name outputs <stamp>_NAME, so a
+//                  second watcher (the home PC's Workday run) never edits the files the GitHub run commits
 //   --no-simplify  skip the SimplifyJobs list
 //   --reset        forget previously seen jobs (everything is reported again)
 //   --out DIR      write state, digest and inbox under DIR instead of the repo (for local tests)
@@ -36,6 +42,11 @@ const opt = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : nu
 const DRY = flag('--dry');
 const ONLY = opt('--company');
 const OUT = opt('--out') ? path.resolve(opt('--out')) : ROOT;
+const atsList = (v) => (v ? v.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean) : null);
+const ONLY_ATS = atsList(opt('--ats'));
+const SKIP_ATS = atsList(opt('--skip-ats')) || [];
+const STATE = opt('--state') ? opt('--state').replace(/[^a-z0-9-]/gi, '').toLowerCase() : '';
+const SUFFIX = STATE ? `_${STATE}` : '';
 // Descriptions fetched per company per run (jobs over the budget are not marked seen; the next run picks them up).
 const MAX_DETAILS_PER_COMPANY = 200;
 const MAX_DETAILS_SIMPLIFY = 150;
@@ -48,9 +59,9 @@ const MIN_DESC_FOR_DOMAIN = 200;
 const P = {
   companies: process.env.COMPANIES_CSV || path.join(ROOT, 'targets', 'companies.csv'),
   keywords: path.join(ROOT, 'watcher', 'keywords.json'),
-  seen: path.join(ROOT, 'watcher', 'state', 'seen.json'),
-  seenOut: path.join(OUT, 'watcher', 'state', 'seen.json'),
-  lastRun: path.join(OUT, 'watcher', 'state', 'last_run.json'),
+  seen: path.join(ROOT, 'watcher', 'state', `seen${SUFFIX}.json`),
+  seenOut: path.join(OUT, 'watcher', 'state', `seen${SUFFIX}.json`),
+  lastRun: path.join(OUT, 'watcher', 'state', `last_run${SUFFIX}.json`),
   digests: path.join(OUT, 'jobs', 'digests'),
   inbox: path.join(OUT, 'jobs', 'inbox'),
   out: path.join(OUT, 'watcher', '.out'),
@@ -102,7 +113,9 @@ async function main() {
   const kw = JSON.parse(fs.readFileSync(P.keywords, 'utf8'));
   const S = makeScorer(kw);
   const allCompanies = parseCSV(fs.readFileSync(P.companies, 'utf8'));
-  const companies = allCompanies.filter((c) => c.enabled !== 'no' && (!ONLY || c.company.toLowerCase().includes(ONLY.toLowerCase())));
+  const atsOf = (c) => (c.ats || '').toLowerCase();
+  const companies = allCompanies.filter((c) => c.enabled !== 'no' && (!ONLY || c.company.toLowerCase().includes(ONLY.toLowerCase()))
+    && !SKIP_ATS.includes(atsOf(c)) && (!ONLY_ATS || ONLY_ATS.includes(atsOf(c))));
   const seen = !flag('--reset') && fs.existsSync(P.seen) ? JSON.parse(fs.readFileSync(P.seen, 'utf8')) : {};
   const rechecked = refreshSeen(seen, kw);
   const prevRun = fs.existsSync(P.lastRun) ? JSON.parse(fs.readFileSync(P.lastRun, 'utf8')) : {};
@@ -157,9 +170,10 @@ async function main() {
     await sleep(500);
   }
 
-  if (!flag('--no-simplify') && !ONLY) {
+  if (!flag('--no-simplify') && !ONLY && !ONLY_ATS) {
     try {
-      const targets = companies.map((c) => [firstWord(c.company), c]).filter(([n]) => n.length > 2);
+      // Every enabled target counts here, also those this run skips by ats (their SimplifyJobs rows are still wanted).
+      const targets = allCompanies.filter((c) => c.enabled !== 'no').map((c) => [firstWord(c.company), c]).filter(([n]) => n.length > 2);
       const sj = await simplifyJobs(kw, targets.map(([n]) => n)); const before = fresh.length;
       const budget = { n: MAX_DETAILS_SIMPLIFY };
       for (const j of sj) {
@@ -202,7 +216,7 @@ async function main() {
 
   for (const d of [P.digests, P.inbox, P.out, path.dirname(P.seenOut)]) fs.mkdirSync(d, { recursive: true });
   fs.writeFileSync(P.seenOut, JSON.stringify(seen));
-  const base = `${day}_${hhmm}`;
+  const base = `${day}_${hhmm}${SUFFIX}`;
   if (report.length) {
     fs.writeFileSync(path.join(P.digests, `${base}.md`), md);
     fs.writeFileSync(path.join(P.inbox, `${base}.jsonl`), report.map((j) => JSON.stringify(inboxRecord(j, stamp))).join('\n') + '\n');
