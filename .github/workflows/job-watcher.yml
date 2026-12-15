@@ -62,7 +62,8 @@ jobs:
           node .github/scripts/copy-companies.mjs private/targets/companies.csv targets/companies.csv
 
       - name: Run watcher
-        run: node watcher/watch.js ${{ inputs.reset && '--reset' || '' }}
+        # Workday answers GitHub runners with HTTP 429 (since 2026-11-18): those companies are searched on the home PC.
+        run: node watcher/watch.js --skip-ats workday ${{ inputs.reset && '--reset' || '' }}
 
       - name: Commit to the private repo (the dashboard imports from there)
         run: |
