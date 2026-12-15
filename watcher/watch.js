@@ -96,6 +96,30 @@ export function refreshSeen(seen, kw) {
   return n;
 }
 
+/** Adapters that list a company's whole board (no search words), so a missing posting is a closed one. Workday and
+ *  PCSX say so themselves (`jobs.complete`): only boards under Workday's 2000 limit / a full PCSX read count. */
+export const WHOLE_BOARD_ATS = new Set(['greenhouse', 'lever', 'ashby', 'rippling', 'pagejson', 'smartrecruiters', 'jibe', 'oracle', 'radancy']);
+/** "gh:tenant:" from "gh:tenant:123": the id prefix one company's feed uses. */
+export const idPrefix = (id) => id.split(':').slice(0, 2).join(':') + ':';
+
+/**
+ * Postings reported earlier (seen r = 1) that a complete read of their feed no longer lists → gone (seen.g = when);
+ * gone ones listed again → back. `listed` = the ids the feed lists now; `prefixes` = that feed's id prefixes.
+ * Guard against an id format change: then most ids the feed lists now were unknown before this run (seen entries
+ * from earlier runs), and nothing is marked; the result says so. (All of a company's reported postings closing at
+ * once is normal: AMD's September internships all closed by December.)
+ */
+export function goneAndBack(seen, prefixes, listed, stamp, { minKnownShare = 0.5, minListed = 20 } = {}) {
+  const mine = Object.keys(seen).filter((id) => id !== FILTERS_KEY && seen[id]?.r === 1 && prefixes.some((p) => id.startsWith(p)));
+  const gone = mine.filter((id) => !seen[id].g && !listed.has(id));
+  const back = mine.filter((id) => seen[id].g && listed.has(id));
+  const known = [...listed].filter((id) => seen[id] && seen[id].t !== stamp).length;
+  if (gone.length && listed.size >= minListed && known < listed.size * minKnownShare) return { gone: [], back: [], suspicious: gone.length };
+  for (const id of gone) seen[id].g = stamp;
+  for (const id of back) delete seen[id].g;
+  return { gone, back, suspicious: 0 };
+}
+
 /** The full record written to the inbox (one JSON object per line). */
 export function inboxRecord(j, stamp) {
   const posted = normalizePosted(j.posted, stamp);
@@ -123,6 +147,8 @@ async function main() {
   const now = new Date(); const stamp = now.toISOString();
   const fresh = []; const errors = []; const manual = []; const stats = []; const counts = { ...prevCounts };
   const reject = (id, s) => { seen[id] = { t: stamp, s, r: 0 }; };
+  // Closed postings: { gone|back: id, company, reason } lines for jobs/inbox/<stamp>_gone.jsonl (the dashboard closes them).
+  const goneLines = [];
 
   // Every posting that passes the title, US-location and domain filters is reported; the score only orders them
   // (the dashboard's rules and ranking do the rest). Only SimplifyJobs rows from companies outside companies.csv
@@ -163,6 +189,15 @@ async function main() {
       if (!jobs.length && was > 0) errors.push(`${c.company} (${ats}): 0 jobs listed (${was} last run); the site may have changed or blocked the runner`);
       else if (was >= 20 && jobs.length < was * 0.4) errors.push(`${c.company} (${ats}): only ${jobs.length} jobs listed (${was} last run); check the adapter`);
       counts[c.company] = jobs.length;
+      const complete = (WHOLE_BOARD_ATS.has(ats) || jobs.complete === true) && !(jobs.warnings || []).length && jobs.length > 0
+        && !(was >= 20 && jobs.length < was * 0.4);
+      if (complete) {
+        const listed = new Set(jobs.map((j) => j.id));
+        const gb = goneAndBack(seen, [...new Set(jobs.map((j) => idPrefix(j.id)))], listed, stamp);
+        for (const id of gb.gone) goneLines.push({ gone: id, company: c.company, reason: `no longer on ${c.company}'s career site`, at: stamp });
+        for (const id of gb.back) goneLines.push({ back: id, company: c.company, at: stamp });
+        if (gb.suspicious) errors.push(`${c.company} (${ats}): ${gb.suspicious} earlier postings missing at once; not marked closed (check the adapter)`);
+      }
       stats.push(`${c.company}: ${jobs.length} listed, ${fresh.length - before} new matches${budget.deferred ? `, ${budget.deferred} deferred to next run` : ''}`);
     } catch (e) {
       errors.push(`${c.company} (${ats}): ${e.message}`);
@@ -184,9 +219,18 @@ async function main() {
           ? { ...j, priority: target.priority, minScore: undefined, fetchDescription: true, keepWithoutDescription: true }
           : { ...j, priority: '' }, target ? budget : { n: 0 });
       }
+      // SimplifyJobs keeps closed listings with active = false.
+      for (const id of sj.inactive || []) {
+        if (seen[id]?.r === 1 && !seen[id].g) { seen[id].g = stamp; goneLines.push({ gone: id, company: 'SimplifyJobs', reason: 'SimplifyJobs marks it closed', at: stamp }); }
+      }
+      for (const id of sj.active || []) {
+        if (seen[id]?.g) { delete seen[id].g; goneLines.push({ back: id, company: 'SimplifyJobs', at: stamp }); }
+      }
       stats.push(`SimplifyJobs: ${sj.length} relevant-category listings, ${fresh.length - before} new matches${budget.deferred ? `, ${budget.deferred} deferred to next run` : ''}`);
     } catch (e) { errors.push(`SimplifyJobs: ${e.message}`); }
   }
+  const goneN = goneLines.filter((l) => l.gone).length;
+  if (goneLines.length) stats.push(`Closed postings: ${goneN} gone${goneLines.length > goneN ? `, ${goneLines.length - goneN} back` : ''}`);
   if (rechecked) stats.push(`Filters changed: ${rechecked} earlier rejections checked again`);
 
   // SimplifyJobs repeats postings the company feeds already have: drop those copies. Company-feed postings are
@@ -217,13 +261,14 @@ async function main() {
   for (const d of [P.digests, P.inbox, P.out, path.dirname(P.seenOut)]) fs.mkdirSync(d, { recursive: true });
   fs.writeFileSync(P.seenOut, JSON.stringify(seen));
   const base = `${day}_${hhmm}${SUFFIX}`;
+  if (goneLines.length) fs.writeFileSync(path.join(P.inbox, `${base}_gone.jsonl`), goneLines.map((l) => JSON.stringify(l)).join('\n') + '\n');
   if (report.length) {
     fs.writeFileSync(path.join(P.digests, `${base}.md`), md);
     fs.writeFileSync(path.join(P.inbox, `${base}.jsonl`), report.map((j) => JSON.stringify(inboxRecord(j, stamp))).join('\n') + '\n');
   }
   fs.writeFileSync(P.lastRun, JSON.stringify({
     at: stamp, matches: report.length, digest: report.length ? `jobs/digests/${base}.md` : null,
-    inbox: report.length ? `jobs/inbox/${base}.jsonl` : null, errors, stats, manual: manual.map((c) => c.company), counts,
+    inbox: report.length ? `jobs/inbox/${base}.jsonl` : null, gone: goneN, errors, stats, manual: manual.map((c) => c.company), counts,
   }, null, 2) + '\n');
   fs.writeFileSync(path.join(P.out, 'issue.md'), md.length > 60000 ? md.slice(0, 60000) + '\n\n_(truncated; see the digest file)_' : md);
   fs.writeFileSync(path.join(P.out, 'count.txt'), String(report.length));

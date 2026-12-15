@@ -76,7 +76,8 @@ export const adapters = {
       for (const t of terms) await scan(t);
       if (!facets.length) warnings.push(`board has ${all.total}+ jobs (over Workday's 2000 limit) and no intern facet; used the search words`);
     }
-    return done(out, warnings);
+    // complete: the whole board was read (under the 2000 limit), so a missing posting is a closed one.
+    return Object.assign(done(out, warnings), { complete: all.complete });
   },
 
   async greenhouse(c) {
@@ -84,6 +85,65 @@ export const adapters = {
     return (d.jobs || []).map((j) => ({
       id: `gh:${c.tenant}:${j.id}`, company: c.company, title: j.title, location: j.location?.name || '',
       url: j.absolute_url, posted: j.updated_at || '', description: stripHtml(j.content),
+    }));
+  },
+
+  // Avature career portals (Sandisk). host = portal host, site = portal path (Careers). The portal has no full list
+  // for tools: its RSS feed returns the 20 newest postings per search word (SearchJobs/<word>/feed/), so the student
+  // words are searched one by one (each capped at 20; together they cover the student postings, so no warning). Each posting page holds country, city and the description as labelled fields.
+  async avature(c, terms) {
+    const out = new Map(); const warnings = [];
+    const words = [...new Set(['internship', 'intern', 'student', 'summer 2027', 'co-op', 'PhD', 'graduate', 'university', ...terms.filter(Boolean)])];
+    const base = `https://${c.host}/${c.site || 'Careers'}`;
+    const strip = (h) => stripHtml(String(h || '').replace(/<!\[CDATA\[|\]\]>/g, ''));
+    for (const w of words) {
+      let xml;
+      try { xml = await http(`${base}/SearchJobs/${encodeURIComponent(w)}/feed/`, { text: true }); }
+      catch (e) { warnings.push(`search "${w}" failed (${e.message})`); continue; }
+      const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].map((m) => m[1]);
+      for (const it of items) {
+        const url = strip((it.match(/<link>([\s\S]*?)<\/link>/) || [])[1]);
+        const num = (url.match(/\/(\d+)\/?$/) || [])[1];
+        if (!num || out.has(num)) continue;
+        const pub = strip((it.match(/<pubDate>([\s\S]*?)<\/pubDate>/) || [])[1]);
+        const job = {
+          id: `av:${c.host}:${num}`, company: c.company, url, location: '', description: '',
+          title: strip((it.match(/<title>([\s\S]*?)<\/title>/) || [])[1]),
+          posted: pub && !Number.isNaN(Date.parse(pub)) ? new Date(pub).toISOString().slice(0, 10) : '',
+        };
+        // The location is only on the posting page, so the page is read before the US-location filter.
+        job.detail = async () => {
+          const page = await http(url, { text: true });
+          const text = stripHtml((page.match(/<article[\s\S]*<\/article>/) || [page])[0]);
+          const country = (text.match(/Country\/Region\s+(.+?)\s+City\b/) || [])[1] || '';
+          const city = (text.match(/\bCity\s+(.+?)\s+Work Location\b/) || [])[1] || '';
+          return { location: [city, country].filter(Boolean).join(', '), description: text };
+        };
+        out.set(num, job);
+      }
+      await sleep(500);
+    }
+    return done(out, warnings);
+  },
+
+  // Career pages that embed their whole job list as a JS array (Ayar Labs: window.__AYAR_CAREER_JOBS__, from Paycor
+  // Recruiting). site = the careers page URL, tenant = the variable name. Each entry: id, title, city, state, country,
+  // summary (HTML description), url, datePosted.
+  async pagejson(c) {
+    const page = await http(c.site, { text: true });
+    const at = page.indexOf(`${c.tenant} = [`);
+    if (at < 0) throw new Error(`${c.tenant} not found on the careers page; the site may have changed`);
+    const start = page.indexOf('[', at);
+    // The array ends at one of the following "];": try each until the text parses (a description may contain "];").
+    let list = null;
+    for (let end = page.indexOf('];', start); end > 0 && !list; end = page.indexOf('];', end + 1)) {
+      try { list = JSON.parse(page.slice(start, end + 1)); } catch { /* not the end yet */ }
+    }
+    if (!Array.isArray(list)) throw new Error(`${c.tenant} could not be read`);
+    return list.filter((j) => j && j.id && j.title).map((j) => ({
+      id: `pj:${c.tenant.replace(/[^A-Za-z0-9]/g, '').toLowerCase()}:${j.id}`, company: c.company, title: String(j.title).replace(/\s+/g, ' ').trim(),
+      location: [j.city, j.state, j.country].filter(Boolean).join(', '), url: j.url || c.careers_url,
+      posted: j.datePosted ? String(j.datePosted).slice(0, 10) : '', description: stripHtml(j.summary),
     }));
   },
 
@@ -146,7 +206,8 @@ export const adapters = {
           });
         }
         if (!ps.length || (page + 1) * 10 >= total) break;
-        await sleep(300);
+        // 1 s between pages: at 0.3 s Microsoft's search answered HTTP 429 after ~70 pages (2026-12-14).
+        await sleep(1000);
       }
     }
     return [...out.values()];
@@ -156,12 +217,15 @@ export const adapters = {
   // descriptions; `detail` reads one from position_details.
   async pcsx(c, terms) {
     const out = new Map(); const warnings = [];
-    for (const term of WHOLE_BOARD) {
+    // Student searches first, then the whole board: Microsoft's search rate-limits (HTTP 429) a full read of its
+    // ~2,100 jobs, and the student roles must not depend on how far the full read gets (2026-12-14).
+    let fullRead = false;
+    for (const term of ['intern', 'student', ...WHOLE_BOARD]) {
       let total = null;
       for (let page = 0; page < MAX_PAGES; page++) {
         let d;
         try { d = await http(`https://${c.host}/api/pcsx/search?domain=${encodeURIComponent(c.tenant)}&query=${encodeURIComponent(term)}&location=&start=${page * 10}`); }
-        catch (e) { if (!out.size) throw e; warnings.push(`stopped at ${page * 10} of ${total} jobs (${e.message}); kept what was read`); break; }
+        catch (e) { if (!out.size) throw e; warnings.push(`${term ? `search "${term}"` : 'full list (student searches done first)'} stopped at ${page * 10} of ${total} jobs (${e.message}); kept what was read`); break; }
         if (page === 0) total = d.data?.count ?? 0;
         const ps = d.data?.positions || [];
         for (const j of ps) {
@@ -177,11 +241,11 @@ export const adapters = {
             },
           });
         }
-        if (!ps.length || (page + 1) * 10 >= total) break;
+        if (!ps.length || (page + 1) * 10 >= total) { if (term === '') fullRead = true; break; }
         await sleep(300);
       }
     }
-    return done(out, warnings);
+    return Object.assign(done(out, warnings), { complete: fullRead });
   },
 
   // AMD's careers site (Jibe front end over iCIMS). host = careers.amd.com

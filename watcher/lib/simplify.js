@@ -6,7 +6,10 @@ export async function simplifyJobs(kw, targetNames) {
   const cfg = kw.simplify; if (!cfg?.url) return [];
   const all = await http(cfg.url, { retries: 2 });
   const terms = new Set(cfg.terms || []), cats = new Set(cfg.categories || []);
-  return all
+  // Ids of closed (inactive) and open listings, for marking reported jobs closed / reopened.
+  const inactive = all.filter((j) => j.id && (!j.active || j.is_visible === false)).map((j) => `simplify:${j.id}`);
+  const active = all.filter((j) => j.id && j.active && j.is_visible !== false).map((j) => `simplify:${j.id}`);
+  const list = all
     .filter((j) => j.active && j.is_visible !== false && (j.terms || []).some((t) => terms.has(t)) && cats.has(j.category))
     .map((j) => {
       const deg = j.degrees || [];
@@ -21,4 +24,5 @@ export async function simplifyJobs(kw, targetNames) {
         source: 'SimplifyJobs', sponsorship: j.sponsorship, degrees: deg.join('/'),
       };
     });
+  return Object.assign(list, { inactive, active });
 }
